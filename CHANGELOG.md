@@ -6,6 +6,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+
+- `.ignore_unknown_arguments` option for tools and prompts, and as a server-wide default (`true`, the previous hard-coded behavior). With `false`, arguments (also nested fields) that the arguments struct does not declare are rejected, and the tool's input schema declares `"additionalProperties":false`.
+- `schema.generateClosedObject`: like `generateObject`, with `"additionalProperties":false` on every struct schema.
+
 ## [0.1.0] - 2026-11-01
 
 First release. Building blocks for [Model Context Protocol](https://modelcontextprotocol.io/specification/2025-11-25) servers (spec 2025-11-25) in Zig 0.17, derived from [zigtools/lsp-kit](https://github.com/zigtools/lsp-kit).

@@ -16,6 +16,9 @@
 //! | `std.json.Value`                  | `{}` (any value)                                |
 //!
 //! A struct field is required unless it is optional or has a default value.
+//! `generateClosedObject` additionally emits `"additionalProperties":false`
+//! on every struct schema, matching `std.json` parsing with
+//! `.ignore_unknown_fields = false`.
 //!
 //! Types can customize their schema by declaring:
 //!
@@ -31,19 +34,32 @@ const std = @import("std");
 /// Returns the minified JSON Schema of `T`.
 pub fn generate(comptime T: type) []const u8 {
     @setEvalBranchQuota(100_000);
-    return comptime schemaOf(T, null);
+    return comptime schemaOf(T, null, false);
 }
 
 /// Like `generate` but always emits an object schema. MCP requires the input
 /// schema of a tool to be of type `"object"`. `void` produces an object
 /// schema without properties.
 pub fn generateObject(comptime T: type) []const u8 {
-    if (T == void) return "{\"type\":\"object\"}";
+    return objectSchema(T, false);
+}
+
+/// Like `generateObject` but every struct schema (including nested ones)
+/// gets `"additionalProperties":false`. Use it for types that are parsed with
+/// `.ignore_unknown_fields = false`. `void` produces an object schema that
+/// allows no properties.
+pub fn generateClosedObject(comptime T: type) []const u8 {
+    return objectSchema(T, true);
+}
+
+fn objectSchema(comptime T: type, comptime closed: bool) []const u8 {
+    if (T == void) return if (closed) "{\"type\":\"object\",\"additionalProperties\":false}" else "{\"type\":\"object\"}";
     switch (@typeInfo(T)) {
         .@"struct" => |info| if (info.is_tuple) @compileError("expected a struct type but got the tuple " ++ @typeName(T)),
         else => @compileError("expected a struct type but got " ++ @typeName(T)),
     }
-    const result = comptime generate(T);
+    @setEvalBranchQuota(100_000);
+    const result = comptime schemaOf(T, null, closed);
     const top_level_type = comptime topLevelType(result);
     if (comptime top_level_type == null or !std.mem.eql(u8, top_level_type.?, "object")) {
         @compileError(@typeName(T) ++ ".json_schema must be an object schema with `\"type\":\"object\"`");
@@ -51,7 +67,7 @@ pub fn generateObject(comptime T: type) []const u8 {
     return result;
 }
 
-fn schemaOf(comptime T: type, comptime description: ?[]const u8) []const u8 {
+fn schemaOf(comptime T: type, comptime description: ?[]const u8, comptime closed: bool) []const u8 {
     const is_container = switch (@typeInfo(T)) {
         .@"struct", .@"enum", .@"union", .@"opaque" => true,
         else => false,
@@ -89,7 +105,7 @@ fn schemaOf(comptime T: type, comptime description: ?[]const u8) []const u8 {
         .comptime_int => "{\"type\":\"integer\"" ++ desc ++ "}",
         .float, .comptime_float => "{\"type\":\"number\"" ++ desc ++ "}",
         // Struct fields unwrap the optional themselves because `null` fields are omitted when serializing.
-        .optional => |info| "{\"anyOf\":[" ++ schemaOf(info.child, null) ++ ",{\"type\":\"null\"}]" ++ desc ++ "}",
+        .optional => |info| "{\"anyOf\":[" ++ schemaOf(info.child, null, closed) ++ ",{\"type\":\"null\"}]" ++ desc ++ "}",
         .@"enum" => |info| blk: {
             var values: []const u8 = "";
             for (info.field_names) |name| values = listAppend(values, jsonString(name));
@@ -97,17 +113,17 @@ fn schemaOf(comptime T: type, comptime description: ?[]const u8) []const u8 {
             break :blk switch (info.mode) {
                 .exhaustive => named ++ desc ++ "}",
                 // `std.json` serializes unnamed values as integers.
-                .nonexhaustive => "{\"anyOf\":[" ++ named ++ "}," ++ schemaOf(info.tag_type, null) ++ "]" ++ desc ++ "}",
+                .nonexhaustive => "{\"anyOf\":[" ++ named ++ "}," ++ schemaOf(info.tag_type, null, closed) ++ "]" ++ desc ++ "}",
             };
         },
         .pointer => |info| switch (info.size) {
             .slice => if (info.child == u8)
                 "{\"type\":\"string\"" ++ desc ++ "}"
             else
-                "{\"type\":\"array\",\"items\":" ++ schemaOf(info.child, null) ++ desc ++ "}",
+                "{\"type\":\"array\",\"items\":" ++ schemaOf(info.child, null, closed) ++ desc ++ "}",
             .one => switch (@typeInfo(info.child)) {
-                .array => |array_info| schemaOf([]const array_info.child, description),
-                else => schemaOf(info.child, description),
+                .array => |array_info| schemaOf([]const array_info.child, description, closed),
+                else => schemaOf(info.child, description, closed),
             },
             .many, .c => @compileError("unable to generate a JSON schema for " ++ @typeName(T)),
         },
@@ -116,9 +132,9 @@ fn schemaOf(comptime T: type, comptime description: ?[]const u8) []const u8 {
         .array => |info| if (info.child == u8)
             "{\"type\":\"string\"" ++ desc ++ "}"
         else
-            "{\"type\":\"array\",\"items\":" ++ schemaOf(info.child, null) ++
+            "{\"type\":\"array\",\"items\":" ++ schemaOf(info.child, null, closed) ++
                 ",\"minItems\":" ++ intString(info.len) ++ ",\"maxItems\":" ++ intString(info.len) ++ desc ++ "}",
-        .@"struct" => structSchema(T, "", "", desc),
+        .@"struct" => structSchema(T, "", "", desc, closed),
         .@"union" => @compileError("unable to generate a JSON schema for the union " ++ @typeName(T) ++ "; declare `pub const json_schema` on it"),
         else => @compileError("unable to generate a JSON schema for " ++ @typeName(T)),
     };
@@ -131,6 +147,7 @@ fn structSchema(
     comptime extra_properties: []const u8,
     comptime extra_required: []const u8,
     comptime desc: []const u8,
+    comptime closed: bool,
 ) []const u8 {
     const info = @typeInfo(T).@"struct";
     if (info.is_tuple) @compileError("unable to generate a JSON schema for the tuple " ++ @typeName(T));
@@ -141,13 +158,14 @@ fn structSchema(
         const field_description = fieldDescription(T, name);
         const is_optional = @typeInfo(FieldType) == .optional;
         const PropertyType = if (is_optional) @typeInfo(FieldType).optional.child else FieldType;
-        properties = listAppend(properties, jsonString(name) ++ ":" ++ schemaOf(PropertyType, field_description));
+        properties = listAppend(properties, jsonString(name) ++ ":" ++ schemaOf(PropertyType, field_description, closed));
         if (!is_optional and attrs.default_value_ptr == null) {
             required = listAppend(required, jsonString(name));
         }
     }
     const required_part = if (required.len == 0) "" else ",\"required\":[" ++ required ++ "]";
-    return "{\"type\":\"object\",\"properties\":{" ++ properties ++ "}" ++ required_part ++ desc ++ "}";
+    const closed_part = if (closed) ",\"additionalProperties\":false" else "";
+    return "{\"type\":\"object\",\"properties\":{" ++ properties ++ "}" ++ required_part ++ closed_part ++ desc ++ "}";
 }
 
 /// Returns the schema of a tagged union whose payloads are structs and whose
@@ -170,10 +188,10 @@ pub fn generateDiscriminated(comptime T: type, comptime tag_field: []const u8) [
                 @compileError(@typeName(Payload) ++ " has a custom jsonStringify, which " ++ @typeName(T) ++ " does not use for its payloads");
             }
             const variant = if (@hasDecl(Payload, "json_schema"))
-                "{\"allOf\":[" ++ structSchema(struct {}, tag_property, jsonString(tag_field), "") ++ "," ++ schemaOf(Payload, null) ++ "]}"
+                "{\"allOf\":[" ++ structSchema(struct {}, tag_property, jsonString(tag_field), "", false) ++ "," ++ schemaOf(Payload, null, false) ++ "]}"
             else variant: {
                 assertDefaultSerialization(Payload);
-                break :variant structSchema(Payload, tag_property, jsonString(tag_field), "");
+                break :variant structSchema(Payload, tag_property, jsonString(tag_field), "", false);
             };
             variants = listAppend(variants, variant);
         }
@@ -187,7 +205,7 @@ pub fn generateAnyOfPayloads(comptime T: type) []const u8 {
     @setEvalBranchQuota(100_000);
     return comptime blk: {
         var variants: []const u8 = "";
-        for (@typeInfo(T).@"union".field_types) |Payload| variants = listAppend(variants, schemaOf(Payload, null));
+        for (@typeInfo(T).@"union".field_types) |Payload| variants = listAppend(variants, schemaOf(Payload, null, false));
         break :blk "{\"anyOf\":[" ++ variants ++ "]}";
     };
 }
@@ -460,6 +478,18 @@ test generateDiscriminated {
 test generateAnyOfPayloads {
     const U = union(enum) { a: bool, b: []const u8 };
     try std.testing.expectEqualStrings("{\"anyOf\":[{\"type\":\"boolean\"},{\"type\":\"string\"}]}", generateAnyOfPayloads(U));
+}
+
+test generateClosedObject {
+    const Point = struct { x: f32, y: f32 };
+    const Args = struct {
+        points: []const Point,
+        name: ?[]const u8 = null,
+    };
+    try std.testing.expectEqualStrings(
+        \\{"type":"object","properties":{"points":{"type":"array","items":{"type":"object","properties":{"x":{"type":"number"},"y":{"type":"number"}},"required":["x","y"],"additionalProperties":false}},"name":{"type":"string"}},"required":["points"],"additionalProperties":false}
+    , generateClosedObject(Args));
+    try std.testing.expectEqualStrings("{\"type\":\"object\",\"additionalProperties\":false}", generateClosedObject(void));
 }
 
 test generateObject {
