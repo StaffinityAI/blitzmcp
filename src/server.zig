@@ -1832,6 +1832,8 @@ test "Context.request needs concurrency" {
 const ConcurrentHandler = struct {
     /// Releases the `wait` tool.
     release: std.Io.Event = .unset,
+    /// Set when `wait` started waiting.
+    started: std.Io.Event = .unset,
     /// Set when `wait` observed its cancelation.
     canceled: std.atomic.Value(bool) = .init(false),
     /// Responses to requests the handler sent itself.
@@ -1843,6 +1845,7 @@ const ConcurrentHandler = struct {
     }
 
     fn wait(handler: *ConcurrentHandler, ctx: *Context) ![]const u8 {
+        handler.started.set(ctx.io);
         handler.release.wait(ctx.io) catch |err| {
             handler.canceled.store(true, .release);
             return err;
@@ -1947,6 +1950,9 @@ test "concurrent: notifications/cancelled cancels the handler" {
     try client.send(
         \\{"jsonrpc":"2.0","id":"x","method":"tools/call","params":{"name":"wait"}}
     );
+    // A request canceled before its handler runs never reaches `wait`, so
+    // cancel only once the handler is waiting.
+    try client.handler.started.wait(TestClient.io);
     try client.send(
         \\{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":"x"}}
     );
@@ -2139,12 +2145,7 @@ test "concurrent: requests still running after the input ends are canceled" {
     );
     // `wait` is never released: closing the input must still let `run` return
     // (after `shutdown_timeout_ms`) by canceling it.
-    try client.send(
-        \\{"jsonrpc":"2.0","id":2,"method":"ping"}
-    );
-    try client.expect(
-        \\{"jsonrpc":"2.0","id":2,"result":{}}
-    );
+    try client.handler.started.wait(TestClient.io);
     try client.stop();
     try std.testing.expect(client.handler.canceled.load(.acquire));
 }
