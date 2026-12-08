@@ -265,6 +265,8 @@ pub const Context = struct {
 ///   also rejected when the `Io` runs out of concurrency.
 /// - `.shutdown_timeout_ms: u64` (default 5000): when the input ends, how long
 ///   requests in flight may still run before they are canceled.
+/// - `.ignore_unknown_arguments: bool` (default `true`): the default for the
+///   tools and prompts that do not set it themselves, see below.
 /// - `.tools`: a tuple of tool definitions:
 ///   - `.name: []const u8` (required)
 ///   - `.call: fn` (required) — the arguments struct is inferred from the
@@ -278,6 +280,11 @@ pub const Context = struct {
 ///   - `.description: []const u8`
 ///   - `.annotations`: fields of `types.ToolAnnotations`
 ///   - `.Args: type` — optional, must match the inferred arguments type
+///   - `.ignore_unknown_arguments: bool` — whether arguments (also nested
+///     fields) that the arguments struct does not declare are ignored. If
+///     `false`, they make the call fail with a tool error and the input schema
+///     declares `"additionalProperties":false`. Defaults to the server's
+///     `.ignore_unknown_arguments`.
 /// - `.prompts`: a tuple of prompt definitions:
 ///   - `.name: []const u8` (required)
 ///   - `.call: fn` (required) — the arguments struct may only contain string
@@ -286,6 +293,8 @@ pub const Context = struct {
 ///     (a single user message).
 ///   - `.title: []const u8`
 ///   - `.description: []const u8`
+///   - `.ignore_unknown_arguments: bool` — like for tools; if `false`, unknown
+///     arguments are rejected with an invalid params error.
 pub fn Server(comptime Handler: type, comptime config: anytype) type {
     const Config = @TypeOf(config);
     const tool_defs = if (@hasField(Config, "tools")) config.tools else .{};
@@ -303,6 +312,12 @@ pub fn Server(comptime Handler: type, comptime config: anytype) type {
         pub const concurrency: Connection.Mode = if (@hasField(Config, "concurrency")) config.concurrency else .serial;
         pub const max_concurrent_requests: usize = if (@hasField(Config, "max_concurrent_requests")) config.max_concurrent_requests else 64;
         pub const shutdown_timeout_ms: u64 = if (@hasField(Config, "shutdown_timeout_ms")) config.shutdown_timeout_ms else 5000;
+        pub const ignore_unknown_arguments: bool = if (@hasField(Config, "ignore_unknown_arguments")) config.ignore_unknown_arguments else true;
+
+        /// Whether the tool or prompt definition `def` ignores unknown arguments.
+        fn ignoresUnknownArguments(comptime def: anytype) bool {
+            return if (@hasField(@TypeOf(def), "ignore_unknown_arguments")) def.ignore_unknown_arguments else ignore_unknown_arguments;
+        }
 
         pub const server_info: types.Implementation = .{
             .name = config.name,
@@ -323,7 +338,10 @@ pub fn Server(comptime Handler: type, comptime config: anytype) type {
                     .name = def.name,
                     .title = optionalField(def, "title"),
                     .description = optionalField(def, "description"),
-                    .inputSchema = .{ .raw = schema.generateObject(ArgsType(Handler, def)) },
+                    .inputSchema = .{ .raw = if (ignoresUnknownArguments(def))
+                        schema.generateObject(ArgsType(Handler, def))
+                    else
+                        schema.generateClosedObject(ArgsType(Handler, def)) },
                     .outputSchema = if (hasStructuredOutput(Result)) .{ .raw = schema.generateObject(Result) } else null,
                     .annotations = if (@hasField(@TypeOf(def), "annotations")) coerceStruct(types.ToolAnnotations, def.annotations) else null,
                 };
@@ -807,7 +825,7 @@ pub fn Server(comptime Handler: type, comptime config: anytype) type {
                 Args,
                 ctx.arena,
                 paramsOrEmpty(arguments),
-                .{ .ignore_unknown_fields = true },
+                .{ .ignore_unknown_fields = comptime ignoresUnknownArguments(def) },
             ) catch |err| {
                 return toolError(ctx.arena, "Invalid arguments for tool '{s}': {s}", .{ def.name, @errorName(err) });
             };
@@ -830,7 +848,7 @@ pub fn Server(comptime Handler: type, comptime config: anytype) type {
                         Args,
                         ctx.arena,
                         paramsOrEmpty(params.arguments),
-                        .{ .ignore_unknown_fields = true },
+                        .{ .ignore_unknown_fields = comptime ignoresUnknownArguments(def) },
                     ) catch |err| {
                         return ctx.fail(error.InvalidParams, "Invalid arguments for prompt '{s}': {s}", .{ def.name, @errorName(err) });
                     };
@@ -1483,6 +1501,40 @@ test "tools/call" {
         \\{"jsonrpc":"2.0","method":"notifications/progress","params":{"progressToken":"p","progress":0.5,"total":1}}
         \\{"jsonrpc":"2.0","id":4,"result":{"content":[{"type":"text","text":"FileNotFound"}],"isError":true}}
         \\{"jsonrpc":"2.0","id":5,"error":{"code":-32602,"message":"Unknown tool: nope"}}
+        \\
+    );
+    try std.testing.expectEqual(1, handler.calls);
+}
+
+test "ignore_unknown_arguments" {
+    // The server default rejects unknown arguments, `echo` overrides it.
+    const StrictServer = Server(TestHandler, .{
+        .name = "strict",
+        .version = "0",
+        .ignore_unknown_arguments = false,
+        .tools = .{
+            .{ .name = "search", .call = TestHandler.search },
+            .{ .name = "echo", .ignore_unknown_arguments = true, .call = TestHandler.echo },
+            .{ .name = "fail", .call = TestHandler.fail },
+        },
+        .prompts = .{
+            .{ .name = "greet", .call = TestHandler.greet },
+        },
+    });
+    var handler: TestHandler = .{};
+    try expectServerExchange(StrictServer, &handler,
+        \\{"jsonrpc":"2.0","id":1,"method":"tools/list"}
+        \\{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"search","arguments":{"query":"zig","extra":1}}}
+        \\{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"echo","arguments":{"text":"hi","extra":1}}}
+        \\{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"search","arguments":{"query":"zig"}}}
+        \\{"jsonrpc":"2.0","id":5,"method":"prompts/get","params":{"name":"greet","arguments":{"name":"Zig","extra":"x"}}}
+        \\
+    ,
+        \\{"jsonrpc":"2.0","id":1,"result":{"tools":[{"name":"search","inputSchema":{"type":"object","properties":{"query":{"type":"string","description":"What to search for"},"limit":{"type":"integer","minimum":0,"maximum":4294967295}},"required":["query"],"additionalProperties":false},"outputSchema":{"type":"object","properties":{"matches":{"type":"array","items":{"type":"string"}}},"required":["matches"]}},{"name":"echo","inputSchema":{"type":"object","properties":{"text":{"type":"string"}},"required":["text"]}},{"name":"fail","inputSchema":{"type":"object","additionalProperties":false}}]}}
+        \\{"jsonrpc":"2.0","id":2,"result":{"content":[{"type":"text","text":"Invalid arguments for tool 'search': UnknownField"}],"isError":true}}
+        \\{"jsonrpc":"2.0","id":3,"result":{"content":[{"type":"text","text":"hi"}]}}
+        \\{"jsonrpc":"2.0","id":4,"result":{"content":[{"type":"text","text":"{\"matches\":[\"zig:10\"]}"}],"structuredContent":{"matches":["zig:10"]}}}
+        \\{"jsonrpc":"2.0","id":5,"error":{"code":-32602,"message":"Invalid arguments for prompt 'greet': UnknownField"}}
         \\
     );
     try std.testing.expectEqual(1, handler.calls);
